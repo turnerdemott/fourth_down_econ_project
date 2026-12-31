@@ -1,4 +1,4 @@
-# fourth_down_model
+# fourth_down_econ_project
 
 **Are NFL coaches brave enough with their 4th down calls?**
 
