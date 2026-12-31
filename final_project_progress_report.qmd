@@ -1,0 +1,37 @@
+---
+title: "Final Project Progress Report"
+subtitle: "Due December 2, 2026, 11:59 PM"
+author: "Turner DeMott"
+format:
+  typst:
+    papersize: us-letter
+    margin:
+      x: 1in
+      y: 1in
+    fontsize: 11pt
+---
+
+
+## Research question
+
+*Restate in one or two sentences the question your project will answer. If the question changed after the feedback on your proposal, say what changed and why.*
+I will be using real NFL dat to see if coaches/teams are attempting to convert on 4th down as much as they should based win-probability maximization or if they are opting to take the safer route and kick more than they should. I will contextualize the results and consider why the on-field decisions may not actually follow my model.
+
+One thing I did not fully consider in my initial proposal was outside factors and the assumption that coaches are acting optimally. Some decisions may not match the model, but that doesn't mean they are bad choices. After reviewing the feedback, I recognize that the coaches' objectives will not necessarily always match the math, and I will need to understand what is really happening to explain those differences.
+
+## Data
+
+*Report the state of your data. Describe the cleaning steps you've done: filtering, variable transformation, etc.*
+The NFL provides very good, detailed data that is easily accessible using R. My filtering was pretty basic. I just needed to filter the data down to plays that suit my question and select only columns that would be useful for my project.
+
+## Challenges
+
+*Describe any problems you ran into while obtaining and cleaning the data, or expect to run into in the analysis, and explain how you are addressing each one.*
+Again, obtaining and cleaning the data was very straight forward. I anticipate the basic procedure I completed will cover most of what I need. Some edge case plays will still need to be removed from the data.  
+
+## Remaining steps
+
+*List what is left to do to complete the final project.*
+
+I need to finish cleanig the data by removing a few rare case plays. Then, I need to get prior week EPA per play for each team and join it to the fourth-down data. I need to calculate go-for-it and conversion rates by yards to go, field position, and season. Then, I can fit the logistic regression conversion model (fourth-down and third-down versions) and check calibration on held-out seasons. Then, I'll fit the random forest, compare it to the logistic model (log loss, AUC), and check whether the number of "should go" plays changes. I'll estimate punt distance and field goal make probability, then compute expected WP for going for it versus kicking on every play. A decision tree on coaches' actual choices will be made and compared against splits from the model's recommendation. I will total the WP lost on kicks the model says should have been attempts, by season and by team and interpret the results, including reasons coaches might rationally differ from the model. Along the way, I'll be writing the report, and that will conclude the project.
+

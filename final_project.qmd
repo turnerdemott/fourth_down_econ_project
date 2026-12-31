@@ -1,0 +1,413 @@
+---
+title: "Are NFL Coaches Brave Enough With Their 4th Down Calls?"
+author: "Turner DeMott"
+format:
+  typst:
+    papersize: us-letter
+    margin:
+      x: 1in
+      y: 1in
+    fontsize: 11pt
+    code-overflow: wrap
+execute:
+  warning: false
+  message: false
+fig-width: 6
+fig-height: 3.5
+fig-dpi: 180
+---
+
+## Introduction
+Do NFL teams go for it on fourth down as often as win-probability maximization recommends, and how much win probability do they give up when they kick instead?
+
+Analytics have made NFL play-calling more aggressive, especially on fourth down. Still, going for it is risky, and a failed attempt can cost a coach their job, while a punt rarely gets anyone fired. Even a decade into the analytics era, coaches may still be too gun-shy. This project measures how often that happens and what it costs. Football is situational, though, and the numbers don't capture everything, so a decision that goes against the model isn't automatically a bad one.
+
+I use NFL play-by-play data from 2016–2025. Logistic regression and a random forest estimate the chance of converting a fourth down. I combine that with win probability to get a recommended decision for every fourth down and compare it with what teams actually did. Finally, decision trees describe how coaches actually make the call.
+
+## Data
+I use data from the nflverse project, loaded in R with `nflreadr`. Each row is one play, with about 370 variables covering the game situation before the snap, what happened on the play, and nflverse's expected points and win probability estimates. I keep regular-season fourth downs from 2016–2025. The 2015 season is loaded only to measure team strength for Week 1 of 2016. I drop plays where no real decision was made: penalties that wipe out the snap, kneel-downs and spikes, and the final two minutes of games decided by more than three scores.
+```{r}
+#| label: setup
+library(nflreadr); library(dplyr); library(readr); library(ggplot2)
+library(ranger); library(rpart); library(rpart.plot)
+```
+```{r}
+#| label: load-data
+#| cache: true
+pbp <- load_pbp(2015:2025) |> filter(season_type == "REG")
+# These teams have all relocated changed abbreviations since 2015, this handles that
+fix_team <- function(x) {
+  case_when(x == "OAK" ~ "LV", x == "SD" ~ "LAC", x == "STL" ~ "LA", .default = x)
+}
+# Punters and kickers, used to flag fake punts / field goals
+kick_ids <- load_rosters(2016:2025) |> filter(position %in% c("P", "K"), !is.na(gsis_id)) |>
+  distinct(gsis_id) |> pull(gsis_id)
+```
+
+**Team strength.** I measure offensive and defensive strength with EPA per play from earlier games that season, so the model only uses what a coach would have known. Week 1 uses the full previous season. Rosters change every offseason, but it's still a decent read on a team coming in.
+```{R}
+#| label: team-strength
+plays <- pbp |> filter(play_type %in% c("pass", "run"), !is.na(epa)) |>
+  mutate(posteam = fix_team(posteam), defteam = fix_team(defteam))
+prior_epa <- function(data, team_col) {
+  weekly <- data |> group_by(season, week, team = {{ team_col }}) |>
+    summarise(epa_sum = sum(epa), n = n(), .groups = "drop")
+  last_season <- weekly |> group_by(season, team) |>
+    summarise(last_season = sum(epa_sum) / sum(n), .groups = "drop") |> mutate(season = season + 1)
+  weekly |> group_by(season, team) |> arrange(week, .by_group = TRUE) |>
+    mutate(prior_weeks = lag(cumsum(epa_sum)) / lag(cumsum(n))) |> ungroup() |>
+    left_join(last_season, by = c("season", "team")) |>
+    mutate(epa_prior = coalesce(prior_weeks, last_season)) |> select(season, week, team, epa_prior)
+}
+off_strength <- prior_epa(plays, posteam) |> rename(posteam = team, off_epa_prior = epa_prior)
+def_strength <- prior_epa(plays, defteam) |> rename(defteam = team, def_epa_prior = epa_prior)
+```
+
+**Fourth-down sample.** Plays remaining after each filtering step.
+```{r}
+#| label: fourth-clean
+garbage_secs <- 120; garbage_margin <- 24   # final two minutes; more than three scores
+fourth_raw <- pbp |> filter(season >= 2016, down == 4, !is.na(play_type)) |>
+  mutate(across(c(posteam, defteam, home_team, away_team), fix_team))
+fourth_step1 <- fourth_raw |> filter(!play_type %in% c("no_play", "qb_kneel", "qb_spike"))
+fourth_step2 <- fourth_step1 |>
+  filter(!(game_seconds_remaining <= garbage_secs & abs(score_differential) > garbage_margin))
+steps <- c("All regular-season fourth downs", "Drop no-plays, kneels, and spikes",
+           "Drop non-competitive final-two-minute plays")
+# Number of plays left after each step
+n_plays <- c(nrow(fourth_raw), nrow(fourth_step1), nrow(fourth_step2))
+cleaning_table <- data.frame(Step = steps, Plays = n_plays)  # Put them side by side in a table
+cleaning_table
+```
+
+Each play is labeled go (run or pass), punt, or fg. Fake punts and fake field goals, where a punter or kicker threw or ran the ball, count as going for it. I leave them out when fitting the conversion models, though, because the surprise makes them unusual. Indoor games get neutral weather (70°F, no wind).
+```{r}
+#| label: fourth-final
+# Team that received the opening kickoff (the other team gets the 2nd-half kickoff)
+opening_receiver <- pbp |> filter(season >= 2016, qtr == 1, play_type == "kickoff") |>
+  group_by(game_id) |> slice(1) |> ungroup() |> transmute(game_id, opening_receiver = fix_team(posteam))
+fourth <- fourth_step2 |> mutate(
+  posteam_coach = if_else(posteam == home_team, home_coach, away_coach),
+  decision = case_when(play_type %in% c("pass", "run") ~ "go", play_type == "punt" ~ "punt",
+                       play_type == "field_goal" ~ "fg"),
+  fake_kick = decision == "go" &
+    (passer_player_id %in% kick_ids | rusher_player_id %in% kick_ids),
+  indoor = roof %in% c("dome", "closed"),
+  temp = if_else(indoor & is.na(temp), 70L, temp),
+  wind = if_else(indoor & is.na(wind), 0L, wind)) |>
+  filter(!is.na(decision)) |> left_join(off_strength, by = c("season", "week", "posteam")) |>
+  left_join(def_strength, by = c("season", "week", "defteam")) |>
+  left_join(opening_receiver, by = "game_id") |>
+  mutate(receive_2h_ko = as.integer(qtr <= 2 & posteam != opening_receiver)) |>
+  select(  # identifiers
+    game_id, play_id, season, week, posteam, defteam, home_team, posteam_coach, desc,
+    # game state before the snap (predictors)
+    qtr, half_seconds_remaining, game_seconds_remaining, score_differential, ydstogo,
+    yardline_100, posteam_timeouts_remaining, defteam_timeouts_remaining, posteam_type,
+    receive_2h_ko, div_game, spread_line, total_line, off_epa_prior, def_epa_prior,
+    roof, indoor, surface, temp, wind,  # environment
+    # the decision and how the play was run
+    decision, fake_kick, play_type, pass, rush, shotgun, no_huddle,
+    kick_distance, return_yards, touchback, field_goal_result, kicker_player_name,  # kicking
+    wp, ep,  # pre-snap value (predictors / benchmark)
+    # outcomes only -- never use as predictors
+    fourth_down_converted, fourth_down_failed, first_down, touchdown, yards_gained, wpa, epa)
+decision_table <- count(fourth, decision)
+# Percentage of all plays for each decision
+decision_table$share <- round(100 * decision_table$n / sum(decision_table$n), 1)
+decision_table$n <- format(decision_table$n, big.mark = ",")  # Add commas to the play counts
+names(decision_table) <- c("Decision", "Plays", "Share (%)")  # Rename the columns and print
+decision_table
+```
+
+The final sample has `r format(nrow(fourth), big.mark = ",")` fourth downs. `r sum(fourth$fake_kick)` of them are flagged as fake kicks.
+
+**Third downs.** Teams mostly go for it on fourth down when things look good, so fourth-down conversion rates are a selected sample. Teams almost always try to convert on third down, so third downs with 10 or fewer yards to go give a useful comparison.
+```{r}
+#| label: third-clean
+third <- pbp |>
+  filter(season >= 2016, down == 3, play_type %in% c("pass", "run"), ydstogo <= 10) |>
+  mutate(across(c(posteam, defteam), fix_team)) |>
+  left_join(off_strength, by = c("season", "week", "posteam")) |>
+  left_join(def_strength, by = c("season", "week", "defteam")) |>
+  select(game_id, play_id, season, week, posteam, defteam, ydstogo, yardline_100, qtr,
+         game_seconds_remaining, score_differential, pass, rush, shotgun, off_epa_prior,
+         def_epa_prior, third_down_converted)
+```
+
+## Methods
+### Method 1: Logistic regression for conversion probability
+Converting is a yes-or-no outcome, so logistic regression fits well. The outcome is whether the offense got a first down or touchdown. The predictors are yards to go, yard line, offensive and defensive strength (one unit = 0.1 EPA per play; a higher defensive value means a worse defense), and whether the offense was trailing in the final five minutes. Compared with my proposal, team strength now uses only earlier games, and I dropped run vs. pass because the recommendation has to be made before the play call is known.
+
+To check for selection bias, I fit the same model on fourth-down attempts and on third downs. I randomly put 80% of games in a training set and test both models on fourth-down attempts from the other 20%, keeping each game's plays together.
+```{r}
+#| label: logit-setup
+add_features <- function(df) {
+  df |> mutate(
+    trailing_late = as.integer(score_differential < 0 & game_seconds_remaining <= 300),
+    off_str = off_epa_prior * 10, def_str = def_epa_prior * 10)  # 1 unit = 0.1 EPA per play
+}
+go_plays <- fourth |> filter(decision == "go", !fake_kick) |> add_features() |>
+  mutate(converted = fourth_down_converted)
+third_plays <- third |> add_features() |> mutate(converted = third_down_converted)
+set.seed(2026)  # Random 80/20 split by game, so plays from one game stay together
+all_games   <- unique(fourth$game_id)
+train_games <- sample(all_games, size = round(0.8 * length(all_games)))
+fourth_train <- filter(go_plays,  game_id %in% train_games)
+fourth_test  <- filter(go_plays, !game_id %in% train_games)
+third_train  <- filter(third_plays, game_id %in% train_games)
+conv_formula <- converted ~ ydstogo + yardline_100 + off_str + def_str + trailing_late
+logit_4th <- glm(conv_formula, data = fourth_train, family = binomial)
+logit_3rd <- glm(conv_formula, data = third_train,  family = binomial)
+```
+
+Odds ratios with 95% confidence intervals for the fourth-down model:
+```{r}
+#| label: logit-odds
+round(exp(cbind(OR = coef(logit_4th), confint.default(logit_4th))), 3)
+```
+
+Performance on held-out fourth-down attempts:
+```{r}
+#| label: logit-eval
+auc <- function(y, p) { r <- rank(p); n1 <- sum(y == 1); n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0) }
+log_loss <- function(y, p) { p <- pmin(pmax(p, 1e-15), 1 - 1e-15)
+  -mean(y * log(p) + (1 - y) * log(1 - p)) }
+fourth_test <- fourth_test |>
+  mutate(p_logit_4th = predict(logit_4th, fourth_test, type = "response"),
+         p_logit_3rd = predict(logit_3rd, fourth_test, type = "response"))
+data.frame(model = c("Trained on 4th downs", "Trained on 3rd downs"),
+  log_loss  = c(log_loss(fourth_test$converted, fourth_test$p_logit_4th),
+                log_loss(fourth_test$converted, fourth_test$p_logit_3rd)),
+  auc       = c(auc(fourth_test$converted, fourth_test$p_logit_4th),
+                auc(fourth_test$converted, fourth_test$p_logit_3rd)),
+  predicted = c(mean(fourth_test$p_logit_4th), mean(fourth_test$p_logit_3rd)),
+  actual    = mean(fourth_test$converted))
+```
+```{r}
+#| label: logit-calibration
+#| fig-height: 2.8
+#| fig-cap: "Calibration on held-out fourth-down attempts. Points on the dashed line mean predicted and actual conversion rates match."
+bind_rows(fourth_test |> mutate(model = "Trained on 4th downs", p = p_logit_4th),
+          fourth_test |> mutate(model = "Trained on 3rd downs", p = p_logit_3rd)) |>
+  group_by(model) |> mutate(bin = ntile(p, 10)) |> group_by(model, bin) |>
+  summarise(predicted = mean(p), actual = mean(converted), .groups = "drop") |>
+  ggplot(aes(predicted, actual, color = model)) +
+  geom_abline(linetype = "dashed", color = "grey50") + geom_line() + geom_point() +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Predicted conversion rate", y = "Actual conversion rate", color = NULL) +
+  theme_minimal() + theme(legend.position = "bottom")
+```
+### Method 2: Random forest for conversion probability
+The logistic regression assumes each predictor works the same everywhere on the field, but short yardage near the goal line might behave differently than at midfield. A random forest averages hundreds of decision trees and can pick up those interactions on its own. I fit it with the same predictors and training games, with at least 100 plays per leaf to keep the probabilities stable, and compare it with the logistic regression on the test games.
+```{r}
+#| label: rf-fit
+rf <- ranger(factor(converted) ~ ydstogo + yardline_100 + off_str + def_str + trailing_late,
+             data = fourth_train, probability = TRUE, num.trees = 500, min.node.size = 100, seed = 2026)
+fourth_test <- fourth_test |> mutate(p_rf = predict(rf, data = fourth_test)$predictions[, "1"])
+```
+
+Logistic regression vs. random forest on held-out attempts:
+```{r}
+#| label: rf-eval
+data.frame(model = c("Logistic regression", "Random forest"),
+  log_loss  = c(log_loss(fourth_test$converted, fourth_test$p_logit_4th),
+                log_loss(fourth_test$converted, fourth_test$p_rf)),
+  auc       = c(auc(fourth_test$converted, fourth_test$p_logit_4th),
+                auc(fourth_test$converted, fourth_test$p_rf)),
+  predicted = c(mean(fourth_test$p_logit_4th), mean(fourth_test$p_rf)),
+  actual    = mean(fourth_test$converted))
+```
+
+### Comparing win probability for going for it and kicking
+For every fourth down, I estimate the win probability of each option using nflfastR's win probability model, in the version that includes the point spread. Going for it either converts, with the chance from my conversion model, or fails and gives the opponent the ball at the spot. A field goal is made or missed, with the make chance from a logistic regression on kick distance. A punt gives the opponent the ball at the expected spot, based on all punts in my data. The model recommends going for it when that beats the better kicking option. I only allow field goals up to 65 yards and punts from the opponent's 30 or farther back, and I run this with both conversion models.
+
+To keep things manageable, I assume a conversion gains exactly the yards needed, touchdowns are worth 7, the clock doesn't move, and kickoffs start at the 25. Overtime is left out.
+```{r}
+#| label: kick-models
+# Field goals: make probability by kick distance
+fg_attempts <- fourth |>
+  filter(decision == "fg", !is.na(field_goal_result), !is.na(kick_distance)) |>
+  mutate(made = as.integer(field_goal_result == "made"))
+fg_model  <- glm(made ~ kick_distance, data = fg_attempts, family = binomial)
+fg_offset <- median(fg_attempts$kick_distance - fg_attempts$yardline_100)
+# Punts: where the opponent starts, measured as their distance from the end zone
+punts <- fourth |> filter(decision == "punt", !is.na(kick_distance)) |>
+  mutate(opp_yl = if_else(touchback == 1, 80,
+                          100 - yardline_100 + kick_distance - coalesce(return_yards, 0)),
+         opp_yl = pmin(pmax(opp_yl, 1), 99))
+punt_model <- lm(opp_yl ~ poly(yardline_100, 3), data = punts)
+```
+```{r}
+#| label: wp-compare
+# Win probability for the OFFENSE after the next possession starts.
+# offense_keeps = TRUE if the offense has the ball next, FALSE if the opponent does.
+# yl = distance from the end zone for whichever team has the ball next.
+next_wp <- function(df, offense_keeps, yl, points = 0) {
+  yl <- pmin(pmax(round(yl), 1), 99)
+  state <- data.frame(
+    home_team = df$home_team, posteam = if (offense_keeps) df$posteam else df$defteam,
+    receive_2h_ko = if (offense_keeps) df$receive_2h_ko
+                    else as.integer(df$qtr <= 2) * (1 - df$receive_2h_ko),
+    score_differential = if (offense_keeps) df$score_differential + points
+                         else -(df$score_differential + points),
+    half_seconds_remaining = df$half_seconds_remaining,
+    game_seconds_remaining = df$game_seconds_remaining, spread_line = df$spread_line,
+    down = 1, ydstogo = pmin(10, yl), yardline_100 = yl,
+    posteam_timeouts_remaining = if (offense_keeps) df$posteam_timeouts_remaining
+                                 else df$defteam_timeouts_remaining,
+    defteam_timeouts_remaining = if (offense_keeps) df$defteam_timeouts_remaining
+                                 else df$posteam_timeouts_remaining)
+  wp <- nflfastR::calculate_win_probability(state)$vegas_wp
+  if (offense_keeps) wp else 1 - wp
+}
+fourth_wp <- fourth |> filter(qtr <= 4) |> add_features()
+# Conversion, field goal, and punt predictions
+fourth_wp$p_logit <- predict(logit_4th, fourth_wp, type = "response")
+fourth_wp$p_rf    <- predict(rf, data = fourth_wp)$predictions[, "1"]
+fourth_wp$p_fg <- predict(fg_model, data.frame(kick_distance = fourth_wp$yardline_100 + fg_offset),
+                          type = "response")
+fourth_wp$punt_yl <- predict(punt_model, fourth_wp)
+# Win probability after each outcome
+td <- fourth_wp$ydstogo >= fourth_wp$yardline_100
+fourth_wp$wp_convert <- ifelse(td, next_wp(fourth_wp, FALSE, 75, points = 7),
+  next_wp(fourth_wp, TRUE, fourth_wp$yardline_100 - fourth_wp$ydstogo))
+fourth_wp$wp_fail    <- next_wp(fourth_wp, FALSE, 100 - fourth_wp$yardline_100)
+fourth_wp$wp_fg_make <- next_wp(fourth_wp, FALSE, 75, points = 3)
+fourth_wp$wp_fg_miss <- next_wp(fourth_wp, FALSE,
+  100 - pmax(fourth_wp$yardline_100 + fg_offset - 10, 20))
+fourth_wp$wp_punt_raw <- next_wp(fourth_wp, FALSE, fourth_wp$punt_yl)
+# Expected win probability of each option and the recommendation
+fourth_wp <- fourth_wp |> mutate(
+  wp_go_logit = p_logit * wp_convert + (1 - p_logit) * wp_fail,
+  wp_go_rf    = p_rf    * wp_convert + (1 - p_rf)    * wp_fail,
+  wp_fg   = if_else(yardline_100 + fg_offset <= 65,
+                    p_fg * wp_fg_make + (1 - p_fg) * wp_fg_miss, NA_real_),
+  wp_punt = if_else(yardline_100 >= 30, wp_punt_raw, NA_real_),
+  wp_kick = pmax(wp_fg, wp_punt, na.rm = TRUE),
+  gap_logit = wp_go_logit - wp_kick,   # positive = going for it is better
+  gap_rf    = wp_go_rf    - wp_kick,
+  rec_logit = if_else(gap_logit > 0, "go", "kick"), rec_rf = if_else(gap_rf > 0, "go", "kick"),
+  actual    = if_else(decision == "go", "go", "kick"))
+```
+
+Model recommendation (logistic regression) vs what teams did:
+```{r}
+#| label: wp-table
+table(Model = fourth_wp$rec_logit, Actual = fourth_wp$actual)
+```
+
+"Go" recommendations from each conversion model, and how often they agree:
+```{r}
+#| label: wp-robust
+data.frame(go_logit = sum(fourth_wp$rec_logit == "go"), go_rf = sum(fourth_wp$rec_rf == "go"),
+           agreement = round(mean(fourth_wp$rec_logit == fourth_wp$rec_rf), 3))
+```
+
+How often the model says go vs. how often teams went, by yards to go (6 = 6 or more):
+```{r}
+#| label: wp-by-distance
+fourth_wp |> group_by(ydstogo = pmin(ydstogo, 6)) |>
+  summarise(model_go = mean(rec_logit == "go"), actual_go = mean(actual == "go"), plays = n())
+```
+
+### Method 3: Decision trees for how coaches decide
+A decision tree splits plays with simple if–then rules, which makes it a good way to describe how coaches decide. I fit one tree on coaches' actual choices and one on the model's recommendations. Each box shows the predicted decision, the share of plays that are "go," and the share of all plays in that group.
+```{r}
+#| label: trees
+tree_formula <- ~ ydstogo + yardline_100 + score_differential + game_seconds_remaining
+fourth_wp <- fourth_wp |> mutate(actual_f = factor(actual,    levels = c("kick", "go")),
+                                 rec_f    = factor(rec_logit, levels = c("kick", "go")))
+coach_tree <- rpart(update(tree_formula, actual_f ~ .), data = fourth_wp, method = "class",
+                    control = rpart.control(maxdepth = 3, cp = 0.001))
+model_tree <- rpart(update(tree_formula, rec_f ~ .), data = fourth_wp, method = "class",
+                    control = rpart.control(maxdepth = 3, cp = 0.001))
+```
+```{r}
+#| label: coach-tree-plot
+#| fig-height: 2.5
+#| fig-cap: "Coaches' actual decisions."
+rpart.plot(coach_tree, type = 2, extra = 106, box.palette = "BuGn")
+```
+```{r}
+#| label: model-tree-plot
+#| fig-height: 2.5
+#| fig-cap: "The win-probability model's recommendations."
+rpart.plot(model_tree, type = 2, extra = 106, box.palette = "BuGn")
+```
+
+How well each tree matches the decisions it was fit to:
+```{r}
+#| label: tree-accuracy
+data.frame(tree = c("Coaches", "Model"), accuracy = round(c(
+  mean(predict(coach_tree, type = "class") == fourth_wp$actual_f),
+  mean(predict(model_tree, type = "class") == fourth_wp$rec_f)), 3))
+```
+
+## Results
+### Conversion models
+Yards to go matters most. Each extra yard cuts the odds of converting by about 14% (odds ratio 0.857). Being farther from the end zone helps a little, about 5% better odds per 10 yards, probably because the field gets crowded near the goal line. A worse defense raises the odds by about 11% per 0.1 EPA allowed. Offensive strength and trailing late weren't significant. Both logistic models were well calibrated and nearly tied on log loss (0.624 vs. 0.623) and AUC (0.699 vs. 0.704). The third-down model predicted a bit lower (50.2% vs. 52.2% actual), so there's some selection bias, but not much. The random forest didn't do any better (log loss 0.630, AUC 0.700), so I use the simpler fourth-down logistic model for the recommendations.
+
+### What teams do vs what the model recommends
+Out of 37,278 regulation fourth downs, the model says go on 42%, but teams went for it on only 18%. Teams kicked on 10,535 plays where the model said go, about two-thirds of all "go" spots. The reverse, going for it when the model said kick, happened on 1,529 plays. The gap is biggest on short and medium distances: on 4th and 2, the model says go 77% of the time and teams went 33%, and on 4th and 5 it's 55% vs. 13%. Many of the "go" calls are close, though: only `r round(100 * mean(fourth_wp$gap_logit[fourth_wp$rec_logit == "go"] > 0.01))`% improve win probability by more than 1 percentage point.
+
+The trees show two different ways of thinking. Coaches follow a few simple rules (89% accuracy). With 2 or more yards to go they kick, unless they're down by more than 3 in the last five minutes, and on 4th and 1 they mostly go past their own 42. The model's cutoff is 7 yards instead of 2, and it doesn't consider time remaining or yardline. The logistic and random forest models agree on 90% of plays, so the choice of model doesn't change this.
+
+### Changes over time
+```{r}
+#| label: by-season
+season_rates <- fourth_wp |>
+  group_by(season) |>
+  summarise(actual_go = mean(actual == "go"), model_go  = mean(rec_logit == "go"), followed  = mean(actual[rec_logit == "go"] == "go"))
+season_rates
+```
+```{r}
+#| label: season-plot
+#| fig-height: 2.5
+#| fig-cap: "Go-for-it rates by season. 'Followed the model' is the share of model 'go' spots where the team went for it."
+ggplot(season_rates, aes(x = season)) +
+  geom_line(aes(y = model_go,  color = "Model says go")) + geom_line(aes(y = actual_go, color = "Teams went for it")) + geom_line(aes(y = followed,  color = "Followed the model")) + geom_point(aes(y = model_go,  color = "Model says go")) + geom_point(aes(y = actual_go, color = "Teams went for it")) + geom_point(aes(y = followed,  color = "Followed the model")) + scale_x_continuous(breaks = 2016:2025) + scale_y_continuous(labels = scales::percent, limits = c(0, NA)) + labs(x = NULL, y = "Share of fourth downs", color = NULL) + theme_minimal() + theme(legend.position = "bottom")
+```
+
+Teams have become more aggressive. When the model recommended going for it, teams did so 22.4% of the time in 2016 and 40.2% in 2025. The overall go-for-it rate rose from 12.6% to 23%. Even so, there is still a gap between the model and the outcomes, which suggests coaches are playing it too conservatively.
+
+### The cost of kicking
+I add up the win probability lost on every play where a team kicked but the model said go. Since win probability is a fraction of a win, the total is roughly expected wins lost. I also show "clear" cases, where going for it was better by more than 1 percentage point, and the cost of the opposite mistake.
+```{r}
+#| label: wp-lost-season
+lost <- fourth_wp |>
+  mutate(lost_kick = if_else(actual == "kick" & gap_logit > 0, gap_logit, 0),
+         lost_go   = if_else(actual == "go"   & gap_logit < 0, -gap_logit, 0))
+
+lost |>
+  group_by(season) |>
+  summarise(kicked_when_go  = sum(actual == "kick" & rec_logit == "go"),
+            wins_lost_kick  = round(sum(lost_kick), 1),
+            wins_lost_clear = round(sum(lost_kick[gap_logit > 0.01]), 1),
+            wins_lost_go    = round(sum(lost_go), 1),
+            per_team_kick   = round(sum(lost_kick) / 32, 2))
+```
+```{r}
+#| label: wp-lost-team
+# Average expected wins lost per season by kicking when the model said go:
+# five teams that lost the most, then five that lost the least
+lost |>
+  group_by(posteam) |>
+  summarise(wins_lost_per_season = round(sum(lost_kick) / 10, 2),
+            followed_model = round(mean(actual[rec_logit == "go"] == "go"), 2)) |>
+  arrange(desc(wins_lost_per_season)) |>
+  slice(c(1:5, (n() - 4):n()))
+```
+
+Over ten seasons, kicking when the model said go cost about 144 expected wins, roughly 0.45 per team per season. Most of it (122 wins) came from clear decisions. Going for it when the model said kick cost only 14 wins, so being too careful cost about ten times more than being too aggressive. The yearly cost dropped from 18.6 wins in 2016 to about 13 in recent seasons. The Giants, Steelers, Broncos, Texans, and Chargers lost the most (about 0.55 wins per season), and the Browns, Packers, Bills, Eagles, and Lions lost the least (0.34–0.40). No team fully followed the model. These totals mix every coach a team had since 2016.
+
+## Conclusion
+NFL teams don't go for it on fourth down as often as the numbers say they should, with the biggest gaps on 4th and 2 through 4th and 5. Kicking in those spots cost about 144 expected wins, around half a win per team per season, and being too conservative cost about ten times more than being too aggressive. Coaches are catching on. They followed the model's "go" calls 40% of the time in 2025, up from 22% in 2016. Most of those calls still end in a kick, though.
+
+That doesn't make every punt a mistake. Many recommendations are close calls, and coaches know things the data doesn't, like injuries, matchups, confidence in a play call, and momentum. A failed fourth down can also cost a coach their job in a way a punt rarely does.
+
+The main limitations are the simplifying assumptions in the win-probability comparison (exact yardage on conversions, no clock runoff, kickoffs at the 25), possible selection bias making longer conversions look easier, missed fakes with direct snaps, and summed win probability being only a rough measure of wins. A good next step would be bootstrapping the conversion model to put a range on each recommendation, which would separate confident calls from true toss-ups.
+
+## AI Use
+I used AI for many of the coding sections because I was not fully familiar with some syntax and was unable to get some of the desired results. AI was also helpful in parsing the data, which I had not seen before this project. Additionally, I used AI to backup my reasoning and help me understand the models when I was confused. The planning and analysis was done by me.

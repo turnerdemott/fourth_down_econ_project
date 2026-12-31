@@ -1,0 +1,93 @@
+---
+title: "Final Project Proposal"
+subtitle: "Due November 9, 2026, 11:59 PM"
+author: "Turner DeMott"
+format:
+  typst:
+    papersize: us-letter
+    margin:
+      x: 1in
+      y: 1in
+    fontsize: 11pt
+---
+
+
+## Data
+
+*Name the dataset you will use. Describe what one row represents, which variables you plan to use, and what sample the dataset covers. If you are proposing a dataset not on the suggested list, you must obtain the dataset and submit it along with your proposal.*
+
+I will use NFL play-by-play data from the nflverse project, accessed in R through the nflreadr package.
+Each observation is a single play. The full data contains roughly 370 variables describing the game situation before the snap (down, yards to go, yard line, quarter, seconds remaining, score differential, timeouts, home/away), the play itself (play type, run or pass, kicker, field goal distance), and what happened (yards gained, first down converted, touchdown, turnover). It also includes nflverse's pre-play and post-play expected points (EP) and win probability (WP) estimates for every play.
+I will restrict the sample to the ten complete regular seasons from 2016 through 2025 and keep only fourth-down plays, giving roughly 40,000 observations. Each fourth down will be classified by the offense's decision: go for it (run or pass), punt, or field goal attempt. I will drop plays with penalties that negate the snap, kneel-downs, and obviously non-competitive late-game situations (e.g., final-minute plays in games decided by more than three scores), since no real decision is being made there. For the conversion model, I will also use third-down plays with comparable yards to go, as explained under Methods.
+
+```{r}
+library(nflreadr)
+library(dplyr)
+library(readr)
+
+# Load 2016-2025 play-by-play and keep regular-season fourth downs
+pbp <- load_pbp(2016:2025)
+
+fourth <- pbp |>
+  filter(down == 4, season_type == "REG", !is.na(play_type)) |>
+  mutate(posteam_coach = if_else(posteam == home_team, home_coach, away_coach)) |>
+  select(
+    # identifiers
+    game_id, play_id, season, week, posteam, defteam, posteam_coach,
+    # game state before the snap (predictors)
+    qtr, half_seconds_remaining, game_seconds_remaining, score_differential,
+    ydstogo, yardline_100, posteam_timeouts_remaining, defteam_timeouts_remaining,
+    posteam_type, div_game, spread_line, total_line,
+    # environment
+    roof, surface, temp, wind,
+    # the decision and how the play was run
+    play_type, pass, rush, shotgun, no_huddle, passer_player_id,
+    # kicking
+    kick_distance, field_goal_result, kicker_player_name,
+    # pre-snap value (predictors / benchmark)
+    wp, ep,
+    # outcomes only -- never use as predictors
+    fourth_down_converted, fourth_down_failed, first_down, touchdown,
+    yards_gained, wpa, epa
+  )
+
+# Team strength (prior-week offensive/defensive EPA per play) is built
+# separately from the full pbp and joined on season, week, and team.
+
+head(fourth, 10)
+glimpse(fourth)
+dim(fourth)
+
+# csv for submission
+write_csv(fourth, "nfl_fourth_downs_2016_2025.csv")
+```
+
+## Research question
+
+*State one narrow question this project will answer, in one or two sentences.*
+
+Do NFL teams go for it on fourth down as often as win-probability maximization recommends, and how much win probability do they give up when they choose to kick instead?
+
+Specifically, I will (1) describe actual go-for-it rates and conversion rates by distance, field position, and season, (2) build a model of the probability of converting a fourth down, (3) use that model to compute the expected win probability of going for it versus kicking in every fourth-down situation, and (4) compare what teams actually did, and what actually happened, to what the model expected.
+
+## Motivation
+
+*Explain why you find this question interesting and worth investigating.*
+
+Fourth down plays are key moments in just about every football game, and there seems to be conflicting viewpoints on what teams should be doing. The coach can choose between a safe option (punting or kicking a field goal) and a risky one (going for it). This decision can be the difference between a win and a loss. Often, commentators will try to criticize coaches for going for it on a fourth down when they do not convert, giving the ball to the other team. Sometimes, even after a conversion, they question whether it was the right call. Millions of fans will look back at one choice and say that a decision was right or wrong based on the outcome, and arguments will ensue over one moment of play. In my opinion, the process and logic behind the decision is very important, maybe even more so than the outcome. Data analysts and "stats nerds" tend to agree. The NFL has seen a sharp rise in the use of analytics in recent years. Play-calling has become more aggressive because of this. A big part of that is taking more risks on fourth downs. Going for it is inherently risky, and getting it wrong can cost a head coach their job. A punt on the other hand, rarely gets anyone fired. It's easy to argue that playing it safe is a good call. However, many coaches may be missing the full mathematical picture. It may be the case that even after an analytics revolution that took place close to a decade ago, coaches are still too gun-shy on critical fourth down plays. This project measures how often that happens and how many wins it costs.
+
+## Methods
+
+*Name the two or three methods you will use. For each one, explain why it is appropriate for your research question and describe how it will let you answer your research question using this dataset.*
+
+1. Logistic regression: probability of conversion
+Converting a fourth down is a binary outcome, and logistic regression gives a probability for each situation along with interpretable coefficients (e.g., how much each additional yard to go lowers the odds of conversion).
+The outcome is whether the offense gained a first down or touchdown. Predictors will include yards to go, yard line, run versus pass, offensive and defensive strength (season-level EPA per play), and whether the team was trailing late. Because teams choose to go for it mostly in favorable situations, observed fourth-down conversions are a selected sample. To address this, I will also train the model on third-down plays with the same yards to go, where teams almost always try to convert, and compare the two versions. I will check calibration by comparing predicted and actual conversion rates on held-out seasons.
+2. Random forest: flexible conversion model and robustness check
+Conversion odds may depend on interactions the logistic model cannot easily capture, such as short yardage near the goal line behaving differently from short yardage at midfield. A random forest captures these interactions without my having to specify them.
+I will fit a random forest with the same predictors and outcome, compare its out-of-sample accuracy (log loss and AUC) with the logistic regression, and inspect variable importance. Most importantly, I will check whether switching models changes the number of fourth downs classified as "should go for it," which tests how sensitive my main conclusion is to modeling choices.
+3. Decision tree: how coaches actually decide
+A decision tree produces a short set of readable if–then rules, which makes it a natural way to describe coaches' actual behavior and compare it to the optimal rule.
+I will fit a classification tree predicting the coach's actual choice (go for it versus kick) from game-state variables. I will then compare its splits with the model-based recommendation, which comes from combining my conversion probability with nflverse's win probability after a conversion, a failure, a punt, or a field goal. This shows where the two rules disagree. To measure the cost of conservative decisions, I will sum the expected win probability lost on plays where the team kicked but the model recommended going for it, by season and by team.
+
+
